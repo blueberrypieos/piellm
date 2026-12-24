@@ -1,0 +1,7 @@
+piellm (1) blueberry-pie-os; urgency=medium
+
+  * Add pie-llm. It downloads, checks and removes language models, and talks
+    to them with llama.cpp.
+  * The list has Qwen2.5 0.5B, Qwen3 0.6B, SmolLM2 360M and Granite 4.0 350M.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 24 Dec 2026 05:00:00 +0000

@@ -1,0 +1,11 @@
+#!/usr/bin/make -f
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+
+include /usr/share/pietoolchain/rules.mk
+
+install:
+	$(MAKE) -C $(SRCROOT) -j$(JOBS) PIETOOLCHAIN=/usr/lib/pietoolchain PIE_SYSROOT=$(SYSROOT) \
+		CXXFLAGS='$(BASE_CFLAGS)' LDFLAGS='$(BASE_LDFLAGS)' O=$(OBJ) DESTDIR=$(ROOT) install
+
+.PHONY: install

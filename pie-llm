@@ -1,0 +1,221 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+#
+# usage: pie-llm list             the models, their size and licence, and which are here
+#        pie-llm chat [NAME]      talk to a model
+#        pie-llm get [NAME]       download a model from its publisher and check it
+#        pie-llm check [NAME]     check a model that is here
+#        pie-llm path [NAME]      print the file of a model
+#        pie-llm remove NAME      delete a model of your own
+#        pie-llm proxy [URL|off]  show, set or turn off the proxy for downloads, - reads the URL from the input
+#
+# NAME is the first model of the list if it is left out. A broken download goes on where it stopped.
+# Models of root are in /var/lib/piellm, for all users. Those of a user are in ~/.local/share/piellm, and come first.
+# The same holds for the proxy, such as http://192.0.2.1:3128. The variables https_proxy and all_proxy come before both.
+# Only its owner can use a proxy that is stored with a password.
+# PIELLM_DIR names another directory for your own. PIELLM_MODELS names another list.
+set -u
+list=${PIELLM_MODELS:-/usr/share/piellm/models}
+shared=/var/lib/piellm
+program=/usr/libexec/piellm/chat
+tab=$(printf '\t')
+child=
+
+fail() { printf 'pie-llm: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n 's/^# \{0,1\}//; 5,11p' "$0" >&2; exit 64; }
+
+if [ -n "${PIELLM_DIR:-}" ]; then own=$PIELLM_DIR
+elif [ "$(id -u)" = 0 ]; then own=$shared
+else own=${HOME:?}/.local/share/piellm
+fi
+case $own in /*) ;; *) own=$PWD/$own ;; esac
+
+next_model() { IFS=$tab read -r name size sum licence source commit file title || [ -n "$name" ]; }
+
+# Set the fields of a model.
+find_model() {
+	while next_model; do
+		[ -z "$name" ] && continue
+		if [ -z "$1" ] || [ "$1" = "$name" ]; then return 0; fi
+	done < "$list"
+	fail "no model $1. See pie-llm list"
+}
+
+# Print where the model is.
+place() {
+	for d in "$own" "$shared"; do
+		[ -f "$d/$name.gguf" ] && { printf '%s\n' "$d/$name.gguf"; return 0; }
+	done
+	return 1
+}
+
+bytes() { if [ -f "$1" ]; then wc -c < "$1" | tr -d ' '; else echo 0; fi; }
+
+# 0 for the file of the list, 1 for another one, 2 if that is not known.
+compare() {
+	[ "$(bytes "$1")" = "$size" ] || return 1
+	echo "checking $name" >&2
+	found=$(openssl dgst -sha256 -r < "$1" | cut -c 1-64)
+	[ ${#found} = 64 ] || return 2
+	[ "$found" = "$sum" ]
+}
+
+# One pie-llm at a time works on a model. The lock is free when this program and its download have ended.
+take_lock() {
+	umask 022
+	mkdir -p "$own" 2>/dev/null || fail "cannot create $own"
+	{ : > "$own/.$name.lock"; } 2>/dev/null || fail "cannot write to $own"
+	exec 9> "$own/.$name.lock"
+	lockf -s -t 0 9 || fail "another pie-llm works on $name"
+}
+
+# Print the proxy that a download uses, or nothing.
+proxy() {
+	for v in "${https_proxy:-}" "${HTTPS_PROXY:-}" "${all_proxy:-}" "${ALL_PROXY:-}"; do
+		[ -n "$v" ] && { printf '%s\n' "$v"; return; }
+	done
+	for d in "$own" "$shared"; do
+		[ -f "$d/.proxy" ] && [ -r "$d/.proxy" ] || continue
+		read -r v < "$d/.proxy" || [ -n "$v" ] || continue
+		[ "$v" = off ] || printf '%s\n' "$v"
+		return
+	done
+}
+
+# Without the name and the password.
+public() { sed 's,//[^/]*@,//,'; }
+
+set_proxy() {
+	url=$1
+	[ "$url" != - ] || read -r url || [ "$url" != - ] || fail "no proxy in the input"
+	[ "$url" = off ] || printf '%s\n' "$url" |
+		grep -Eqx '(https?|socks5h)://([^][:space:]/@]*@)?(\[[0-9a-fA-F:.]+\]|[^][:space:]/@:]+)(:[0-9]{1,5})?/?' ||
+		fail "a proxy is http://, https:// or socks5h://, a host, and a port"
+	[ "$(printf '%s\n' "$url" | wc -l)" -eq 1 ] || fail "a proxy is one line"
+	[ -d "$own/.proxy" ] && fail "$own/.proxy is a directory"
+	umask 022
+	mkdir -p "$own" 2>/dev/null || fail "cannot create $own"
+	mode=644
+	case $url in *@*) mode=600 ;; esac
+	new=$own/.proxy.$$
+	(umask 077 && printf '%s\n' "$url" > "$new") && chmod $mode "$new" && mv -f "$new" "$own/.proxy" || fail "cannot write to $own"
+}
+
+stop() {
+	[ -n "$child" ] && kill "$child" 2>/dev/null && wait "$child"
+	exit "$1"
+}
+
+download() {
+	progress=--silent
+	[ -t 2 ] && progress=--progress-bar
+	curl -q --globoff --proto =https --proto-redir =https --location --max-redirs 5 --fail --show-error $progress \
+		--connect-timeout 20 --speed-limit 1024 --speed-time 60 --max-filesize $((size - $(bytes "$1"))) \
+		--continue-at - --output "$1" "https://huggingface.co/$source/resolve/$commit/$file" &
+	child=$!
+	wait "$child"
+	rc=$?
+	child=
+	return $rc
+}
+
+# Print the model that path finds, if it is the one of the list.
+good() {
+	there=$(place) || return 1
+	compare "$there"
+	case $? in
+	0) printf '%s\n' "$there" ;;
+	1) return 1 ;;
+	2) fail "cannot check $there" ;;
+	esac
+}
+
+get() {
+	good && return
+	take_lock
+	good && return
+	there=$(place) && echo "$there is damaged or another version" >&2
+	[ -d "$own/$name.gguf" ] && fail "$own/$name.gguf is a directory"
+	echo "$title, $((size / 1000000)) MB, licence $licence" >&2
+	echo "from https://huggingface.co/$source" >&2
+	https_proxy=$(proxy)
+	if [ -n "$https_proxy" ]; then
+		export https_proxy
+		printf 'with the proxy %s\n' "$(printf '%s\n' "$https_proxy" | public)" >&2
+	else
+		unset https_proxy
+	fi
+	part=$own/.$name.$(printf %s "$sum" | cut -c 1-16).part
+	[ "$(bytes "$part")" -gt "$size" ] && rm -f "$part"
+	if [ "$(bytes "$part")" != "$size" ]; then
+		free=$(df -Pk "$own" | awk 'NR == 2 { for (i = NF; i > 1; i--) if ($i ~ /%$/) { print $(i - 1); exit } }')
+		[ -n "$free" ] || fail "cannot read the free space of $own"
+		need=$(((size - $(bytes "$part")) / 1024 + 65536))
+		[ "$free" -ge "$need" ] || fail "$own has $((free / 1024)) MiB free, $((need / 1024 + 1)) MiB are needed"
+		download "$part" || rc=$?
+		case ${rc:-0} in
+		33 | 36 | 63) rm -f "$part"; rc=0; download "$part" || rc=$? ;;
+		esac
+		[ "${rc:-0}" = 0 ] || fail "the download failed. If it was interrupted, run the command again to go on"
+	fi
+	compare "$part"
+	case $? in
+	1) rm -f "$part" || exit 1; fail "the file is not the expected one. It was deleted" ;;
+	2) fail "cannot check the file. It stays, run the command again" ;;
+	esac
+	if chmod 644 "$part" && sync && mv -f "$part" "$own/$name.gguf"; then printf '%s\n' "$own/$name.gguf"
+	else fail "cannot write $own/$name.gguf"
+	fi
+}
+
+chat() {
+	[ -x "$program" ] || fail "no chat program at $program"
+	if ! there=$(place) || [ "$(bytes "$there")" != "$size" ]; then
+		[ -t 0 ] && [ -t 2 ] || fail "$name is not here. Get it with pie-llm get $name"
+		printf '%s is not here. Download %d MB, licence %s? [y/N] ' "$title" $((size / 1000000)) "$licence" >&2
+		read -r answer || exit 1
+		case $answer in y | Y | yes | Yes | YES) ;; *) exit 1 ;; esac
+		get > /dev/null
+		there=$(place) || exit 1
+	fi
+	exec 9>&-
+	exec "$program" "$there" "$title"
+}
+
+trap 'stop 129' HUP
+trap 'stop 130' INT
+trap 'stop 143' TERM
+case $#:${1:-} in
+1:list | [12]:chat | [12]:get | [12]:check | [12]:path) ;;
+1:proxy) proxy | public; exit ;;
+2:proxy) set_proxy "$2"; exit ;;
+2:remove) [ -n "$2" ] || usage ;;
+*) usage ;;
+esac
+[ -f "$list" ] && [ -r "$list" ] || fail "no list of models at $list"
+[ "$1" = list ] || find_model "${2:-}"
+case $1 in
+list)
+	while next_model; do
+		[ -z "$name" ] && continue
+		here=$(place) || here=-
+		printf '%-14s %4d MB  %-11s %-24s %s\n' "$name" $((size / 1000000)) "$licence" "$title" "$here"
+	done < "$list" ;;
+chat) chat ;;
+get) get ;;
+check)
+	there=$(place) || fail "$name is not here"
+	compare "$there"
+	case $? in
+	0) printf '%s: good\n' "$there" ;;
+	1) fail "$there is damaged or another version. Get it again with pie-llm get $name" ;;
+	2) fail "cannot read $there" ;;
+	esac ;;
+path) place || fail "$name is not here. Get it with pie-llm get $name" ;;
+remove)
+	set -- "$own/.$name."????????????????.part
+	[ -f "$own/$name.gguf" ] || [ -f "$1" ] || fail "$name is not in $own"
+	take_lock
+	rm -f "$own/$name.gguf" "$@" || exit 1 ;;
+esac
